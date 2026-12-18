@@ -1,0 +1,26 @@
+import { Router } from 'express';
+import accounting from './accounting.routes';
+import admin from './admin.routes';
+import auth from './auth.routes';
+import branch from './branch.routes';
+import cashStaff from './cashStaff.routes';
+import deposit from './deposit.routes';
+import employee from './employee.routes';
+import files from './files.routes';
+import loan from './loan.routes';
+import loanStaff from './loanStaff.routes';
+import member from './member.routes';
+
+const r = Router();
+r.use('/auth', auth);
+r.use('/members', member);
+r.use('/files', files);
+r.use('/employees', employee);
+r.use('/branches', branch);
+r.use('/deposits', deposit);
+r.use('/loan-staff', loanStaff);
+r.use('/cash-staff', cashStaff);
+r.use('/loans', loan);
+r.use('/accounting', accounting);
+r.use('/admin', admin);
+export default r;

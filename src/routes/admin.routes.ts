@@ -1,0 +1,21 @@
+import { Router } from 'express';
+import * as c from '../controllers/rbac.controller';
+import { auditTrail } from '../middleware/audit';
+import { authenticate, authorize } from '../middleware/auth';
+import { branchContext } from '../middleware/branch';
+import { validate } from '../middleware/validate';
+import { employeeRoleAssign, permissionCreate, roleCreate, rolePermissionAssign } from '../types/schemas';
+
+const r = Router();
+r.use(authenticate, branchContext, authorize('admin'), auditTrail('rbac'));
+r.get('/audit-logs', c.auditLogs);
+r.get('/roles', c.listRoles);
+r.post('/roles', validate(roleCreate), c.createRole);
+r.get('/permissions', c.listPermissions);
+r.post('/permissions', validate(permissionCreate), c.createPermission);
+r.post('/roles/:roleId/permissions', validate(rolePermissionAssign), c.assignPermission);
+r.delete('/roles/:roleId/permissions/:permissionId', c.removePermission);
+r.get('/employees/:employeeId/permissions', c.employeePermissions);
+r.post('/employees/:employeeId/roles', validate(employeeRoleAssign), c.assignRole);
+r.delete('/employees/:employeeId/roles/:roleId', c.removeRole);
+export default r;

@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+*.log
+
+# member pictures are stored on disk (not in git); keep the empty folders
+uploads/profile/*
+uploads/signature/*
+!uploads/profile/.gitkeep
+!uploads/signature/.gitkeep

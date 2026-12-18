@@ -1,0 +1,20 @@
+import { Router } from 'express';
+import * as c from '../controllers/accounting.controller';
+import { auditTrail } from '../middleware/audit';
+import { authenticate, authorize } from '../middleware/auth';
+import { branchContext } from '../middleware/branch';
+import { validate } from '../middleware/validate';
+import { coaCreate, coaUpdate, journalCreate } from '../types/schemas';
+
+const r = Router();
+r.use(authenticate, branchContext, authorize('accounting', 'admin'), auditTrail('journal_entries'));
+r.get('/chart-of-accounts', c.listAccounts);
+r.post('/chart-of-accounts', validate(coaCreate), c.createAccount);
+r.put('/chart-of-accounts/:id', validate(coaUpdate), c.updateAccount);
+r.get('/trial-balance', c.trialBalance);
+r.get('/journal-entries', c.listJournals);
+r.post('/journal-entries', validate(journalCreate), c.createJournal);
+r.get('/journal-entries/:id', c.getJournal);
+r.post('/journal-entries/:id/post', c.postJournal);
+r.post('/journal-entries/:id/reverse', c.reverseJournal);
+export default r;
