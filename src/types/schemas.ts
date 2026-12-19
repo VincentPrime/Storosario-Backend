@@ -205,11 +205,13 @@ export const loanPaymentCreate = z.object({
   loan_id: uuid,
   amount_paid: z.number().positive(),
   payment_method: z.string().max(30).optional(),
-  // where any excess beyond what's currently due should go. Defaults to crediting the loan itself
-  // (the existing prepaid_credit behaviour) when left out, same as before this field existed.
-  excess_destination: z
-    .union([z.object({ type: z.literal('credit') }), z.object({ type: z.literal('deposit'), product_code: z.string().min(1) })])
-    .optional(),
+  // Whenever a payment includes more than the current installment needs, the teller says where that
+  // excess goes: 'balance' lowers THIS loan's own remaining principal and recalculates the installments
+  // still ahead; 'deposit' banks it in one of the member's deposit products (Savings, Share Capital,
+  // Special Deposit, Damayan Deposit, or Loans Prep); 'loan' applies it straight onto another of the
+  // member's active loans as an immediate payment there. Required whenever there IS an excess - the
+  // backend rejects with a clear error (and no partial side effects) if it's missing.
+  excess_destination: z.union([z.object({ type: z.literal('balance') }), z.object({ type: z.literal('deposit'), product_code: z.string().min(1) }), z.object({ type: z.literal('loan'), loan_id: uuid })]).optional(),
 });
 
 export const coaCreate = z.object({

@@ -5,7 +5,7 @@ import { AppError } from '../utils/AppError';
 import { buildUpdate, cents, genRef, paging, today } from '../utils/helpers';
 import { buildSchedule, diminishingMonthlyCents } from '../utils/loanCalc';
 import { previewPayments } from '../utils/loanPreview';
-import { creditDepositByProductCode, creditLoanDisbursement } from './deposit.service';
+import { creditDepositByProductCode, creditLoanDisbursement, debitDepositByProductCode } from './deposit.service';
 import { ensureShadowProfile, findActiveGM } from './directory.service';
 
 const GM_THRESHOLD = 50000;
@@ -20,6 +20,29 @@ function assertApplicable(p: any, amount: number, term: number) {
   if (amount < Number(p.minimum_amount)) throw new AppError(400, `Minimum amount is ${p.minimum_amount}`);
   if (p.maximum_amount !== null && amount > Number(p.maximum_amount)) throw new AppError(400, `Maximum amount is ${p.maximum_amount}`);
   if (p.maximum_term_months !== null && term > p.maximum_term_months) throw new AppError(400, `Maximum term is ${p.maximum_term_months} months`);
+}
+
+/**
+ * A member can hold more than one active loan at a time, but never two of the SAME loan product
+ * (type) at once - e.g. a second Regular Loan can't be filed while an existing one is still unresolved
+ * or unfinished, but a Character Loan can be filed alongside it. "Unfinished" covers an application
+ * still being decided on (UNDER_REVIEW/PENDING_GM_APPROVAL - no need to let two of the same type race
+ * through review at once) and a loan that hasn't been paid off yet (anything other than COMPLETED or
+ * CANCELLED - DEFAULTED still counts as outstanding, not "fully paid").
+ */
+async function assertNoSameTypeLoan(c: PoolClient, financialInfoId: string, loanProductId: string, productName: string) {
+  const existingApp = await one(
+    c,
+    `SELECT id FROM public.loan_applications WHERE financial_info_id = $1 AND loan_product_id = $2 AND status IN ('UNDER_REVIEW','PENDING_GM_APPROVAL') LIMIT 1`,
+    [financialInfoId, loanProductId],
+  );
+  if (existingApp) throw new AppError(409, `This member already has a ${productName} application awaiting a decision`);
+  const existingLoan = await one(
+    c,
+    `SELECT id FROM public.loans WHERE financial_info_id = $1 AND loan_product_id = $2 AND status NOT IN ('COMPLETED','CANCELLED') LIMIT 1`,
+    [financialInfoId, loanProductId],
+  );
+  if (existingLoan) throw new AppError(409, `This member already has an active ${productName} - it must be fully paid before another ${productName} can be applied for`);
 }
 
 /** What the member would pay, for monthly, semi-monthly and weekly payments. Nothing is saved. */
@@ -120,6 +143,7 @@ export async function createApplication(db: Pool, d: any, employeeId: string) {
   return withTransaction(db, async (c) => {
     const p = await one(c, `SELECT * FROM public.loan_products WHERE id = $1`, [d.loan_product_id]);
     assertApplicable(p, d.requested_amount, d.requested_term);
+    await assertNoSameTypeLoan(c, d.financial_info_id, d.loan_product_id, p.product_name);
 
     const { approvedBy1Id, gmRequired, gm } = await resolveApprovers(c, employeeId, d.requested_amount, d.approved_by_1_id);
     let approvedBy3Id: string | null = null;
@@ -261,7 +285,9 @@ export async function actOnApplication(db: Pool, id: string, action: string, rem
           app.id,
           app.financial_info_id,
           app.loan_product_id,
-          genRef('LN'),
+          // the loan's reference number IS the application's reference number - one identifier for the
+          // whole process, from filing through disbursement, repayment, and every printed document
+          app.application_no,
           app.requested_amount,
           p.interest_rate,
           p.interest_method_id,
@@ -320,22 +346,37 @@ export const listLoans = (db: Pool, q: Request['query']) => {
  * however the member actually paid (on time, late, with an excess credited forward, etc.) rather than
  * the theoretical schedule.
  */
+/**
+ * Balance After for every installment is just the loan's principal minus however much principal_due has
+ * been retired by that point - this is ALWAYS the current, live figure, because principal_due itself is
+ * rewritten in place whenever an excess payment triggers a recalculation (see settleLoanPayment). So by
+ * default (nothing paid yet, nothing recalculated) this matches the original projected schedule exactly -
+ * the same "Balance After" the Loan Preview showed - and it automatically shifts for every row still ahead
+ * the moment an excess payment lowers the remaining principal. No separate "predicted vs actual" bookkeeping
+ * is needed; the schedule table itself is always the single source of truth.
+ */
 async function scheduleWithBalances(db: Pool | PoolClient, loanId: string) {
   return rows(
     db,
-    `WITH alloc AS (
-       SELECT schedule_id, SUM(principal_paid) AS principal_paid FROM public.loan_payment_allocations GROUP BY schedule_id
-     ), sched AS (
-       SELECT ls.*, COALESCE(a.principal_paid, 0) AS row_principal_paid
-         FROM public.loan_schedules ls LEFT JOIN alloc a ON a.schedule_id = ls.id
-        WHERE ls.loan_id = $1
-     )
-     SELECT s.*,
-            CASE WHEN s.row_principal_paid > 0
-                 THEN (SELECT l.principal_amount FROM public.loans l WHERE l.id = $1) - SUM(s.row_principal_paid) OVER (ORDER BY s.installment_number)
-                 ELSE NULL END AS balance_after
-       FROM sched s
-      ORDER BY s.installment_number`,
+    `SELECT ls.*,
+            (SELECT l.principal_amount FROM public.loans l WHERE l.id = $1)
+              - SUM(ls.principal_due) OVER (ORDER BY ls.installment_number) AS balance_after
+       FROM public.loan_schedules ls
+      WHERE ls.loan_id = $1
+      ORDER BY ls.installment_number`,
+    [loanId],
+  );
+}
+
+/** The "why did the balance change" audit trail - one row per excess payment that reduced the schedule. */
+async function loanAdjustments(db: Pool | PoolClient, loanId: string) {
+  return rows(
+    db,
+    `SELECT a.id, a.amount, a.description, a.adjustment_date, p.payment_reference
+       FROM public.loan_balance_adjustments a
+       LEFT JOIN public.loan_payments p ON p.id = a.payment_id
+      WHERE a.loan_id = $1
+      ORDER BY a.adjustment_date`,
     [loanId],
   );
 }
@@ -344,7 +385,8 @@ export async function getLoan(db: Pool, id: string) {
   const loan = await one(db, `SELECT * FROM public.loans WHERE id = $1`, [id]);
   if (!loan) throw new AppError(404, 'Loan not found');
   const schedule = await scheduleWithBalances(db, id);
-  return { ...loan, schedule };
+  const adjustments = await loanAdjustments(db, id);
+  return { ...loan, schedule, adjustments };
 }
 
 /**
@@ -427,13 +469,58 @@ export async function disburseLoan(db: Pool, id: string, employeeId: string, pro
         [id, s.installment_number, s.due_date, s.principal_due, s.interest_due, s.total_due],
       );
     }
+    const credit = await creditLoanDisbursement(c, { financial_info_id: loan.financial_info_id, amount: Number(loan.principal_amount), loan_reference: loan.loan_reference }, employeeId, processedAt);
+
+    // Loans Prep: if this member banked money when a previous loan of theirs was paid off in full, apply
+    // up to this new loan's principal against it right away - they still receive the full amount they
+    // asked for (the disbursement credit above already did that in full), but what they actually owe
+    // starts out lower from day one. Only safe to recalculate for the diminishing-balance method today.
+    let outstandingPrincipal = Number(loan.principal_amount);
+    let loansPrepApplied: Awaited<ReturnType<typeof debitDepositByProductCode>> | null = null;
+    if (method === 'DIMINISHING') {
+      const prep = await one(
+        c,
+        `SELECT COALESCE(SUM(dt.amount * dtt.balance_direction), 0) AS bal
+           FROM public.deposit_transactions dt
+           JOIN public.deposit_transaction_types dtt ON dtt.id = dt.transaction_type_id
+           JOIN public.deposit_accounts da ON da.id = dt.account_id
+           JOIN public.deposit_products dp ON dp.id = da.product_id
+          WHERE da.financial_info_id = $1 AND dp.product_code = 'LOANS-PREP' AND dt.status = 'POSTED'`,
+        [loan.financial_info_id],
+      );
+      const prepAmountCents = Math.min(cents(prep.bal), cents(loan.principal_amount));
+      if (prepAmountCents > 0) {
+        loansPrepApplied = await debitDepositByProductCode(
+          c,
+          { financial_info_id: loan.financial_info_id, product_code: 'LOANS-PREP', amount: prepAmountCents / 100, ref_prefix: 'LNPREP', description: `Applied to new loan ${loan.loan_reference}` },
+          employeeId,
+          processedAt,
+        );
+        if (loansPrepApplied) {
+          outstandingPrincipal = Number(loan.principal_amount) - prepAmountCents / 100;
+          const recalculated = diminishingMonthlyCents(outstandingPrincipal, Number(loan.interest_rate), loan.term_months);
+          for (let i = 0; i < sched.length; i++) {
+            const { principal, interest } = recalculated[i];
+            await c.query(`UPDATE public.loan_schedules SET principal_due=$1, interest_due=$2, total_due=$3 WHERE loan_id=$4 AND installment_number=$5`, [
+              principal / 100,
+              interest / 100,
+              (principal + interest) / 100,
+              id,
+              sched[i].installment_number,
+            ]);
+          }
+          await c.query(`INSERT INTO public.loan_balance_adjustments (loan_id,payment_id,amount,description) VALUES ($1,NULL,$2,'Loans Prep Applied')`, [id, -(prepAmountCents / 100)]);
+        }
+      }
+    }
+
     const updated = await one(
       c,
-      `UPDATE public.loans SET status='DISBURSED', loan_date=$1, maturity_date=$2, updated_at=now() WHERE id=$3 RETURNING *`,
-      [start, sched[sched.length - 1].due_date, id],
+      `UPDATE public.loans SET status='DISBURSED', loan_date=$1, maturity_date=$2, outstanding_principal=$3, updated_at=now() WHERE id=$4 RETURNING *`,
+      [start, sched[sched.length - 1].due_date, outstandingPrincipal, id],
     );
-    const credit = await creditLoanDisbursement(c, { financial_info_id: loan.financial_info_id, amount: Number(loan.principal_amount), loan_reference: loan.loan_reference }, employeeId, processedAt);
-    return { loan: updated, schedule: sched, credit };
+    const schedule = await scheduleWithBalances(c, id);
+    return { loan: updated, schedule, credit, loans_prep_applied: loansPrepApplied };
   });
 }
 
@@ -448,110 +535,188 @@ export const listPayments = (db: Pool, loanId: string) =>
   );
 
 /**
- * Posts a payment. The CURRENT (oldest unpaid) installment is settled in the usual order:
- * penalty -> interest -> principal. No other schedule row's principal_due/interest_due/total_due is
- * ever touched here, and no future installment is ever marked paid early.
+ * Posts a payment. The CURRENT (oldest unpaid) installment is settled first, in the usual order:
+ * penalty -> interest -> principal.
  *
- * Anything paid beyond the current installment's full due (the "excess") goes, per `d.excess_destination`:
- *   - { type: 'credit' } or left out (the default): kept on the loan itself as `prepaid_credit`, to be
- *     applied the same way (penalty -> interest -> principal) against the next installment that falls due.
- *   - { type: 'deposit', product_code }: swept immediately into that deposit product's account for this
- *     member (Savings, Share Capital, Special Deposit, or any other deposit-enabled product), opening the
- *     account if the member doesn't already have one - nothing is left as loan credit in that case.
+ * Anything paid beyond that installment's full due is an EXCESS, and the teller ALWAYS says where it goes
+ * via `d.excess_destination` - nothing is ever applied automatically:
+ *   - { type: 'balance' }: lowers THIS loan's own remaining principal and recalculates every installment
+ *     still ahead (same diminishing-balance rule, smaller balance, same number of installments left).
+ *     Only valid while there's still a future installment to reduce, and only for an amount that doesn't
+ *     overpay the loan entirely (if it would, pick a deposit or another loan instead).
+ *   - { type: 'deposit', product_code }: swept into that deposit product for this member (Savings, Share
+ *     Capital, Special Deposit, Damayan Deposit, Loans Prep, or any other deposit-enabled product),
+ *     opening the account if needed. Loans Prep specifically is only offered once this loan is fully paid
+ *     off and the member has no other active loan to apply it to instead.
+ *   - { type: 'loan', loan_id }: applied as an immediate payment on another of the member's own active
+ *     loans (which may itself reduce THAT loan's balance and recalculate its own remaining schedule).
+ * An excess with no (or an invalid) destination is rejected - the teller must choose.
  */
 export async function recordPayment(db: Pool, d: any, employeeId: string, processedAt: string) {
   return withTransaction(db, async (c) => {
-    const loan = await one(c, `SELECT * FROM public.loans WHERE id = $1 FOR UPDATE`, [d.loan_id]);
-    if (!loan) throw new AppError(404, 'Loan not found');
-    if (!['DISBURSED', 'ACTIVE', 'DEFAULTED'].includes(loan.status)) throw new AppError(409, `Loan is ${loan.status}, cannot accept payments`);
+    const result = await settleLoanPayment(c, d.loan_id, cents(d.amount_paid), employeeId, processedAt, d.payment_method ?? null, 'PAY', d.excess_destination ?? null);
+    const schedule = await scheduleWithBalances(c, d.loan_id);
+    const adjustments = await loanAdjustments(c, d.loan_id);
+    return { ...result, loan: { ...result.loan, schedule, adjustments } };
+  });
+}
 
-    const sched = await rows(
-      c,
-      `SELECT s.*, COALESCE(x.pp,0) AS pp, COALESCE(x.ip,0) AS ip, COALESCE(x.pen,0) AS pen
-         FROM public.loan_schedules s
-         LEFT JOIN (SELECT a.schedule_id, SUM(a.principal_paid) pp, SUM(a.interest_paid) ip, SUM(a.penalty_paid) pen
-                      FROM public.loan_payment_allocations a JOIN public.loan_payments p ON p.id = a.payment_id
-                     WHERE p.status = 'POSTED' GROUP BY a.schedule_id) x ON x.schedule_id = s.id
-        WHERE s.loan_id = $1 AND s.status <> 'PAID' ORDER BY s.installment_number FOR UPDATE OF s`,
-      [loan.id],
+/**
+ * The actual settlement engine behind recordPayment(), factored out so a "final excess" that the teller
+ * routes onto ANOTHER of the member's loans can be applied with exactly the same rules (settle the
+ * current installment, reduce principal and recalculate the rest with any further excess, and - in the
+ * rare case that even THAT loan is overpaid beyond its own remaining balance - fail clearly rather than
+ * silently chaining onto a third loan).
+ */
+interface SettlePaymentResult {
+  payment: any;
+  loan: any;
+  excess_deposit: Awaited<ReturnType<typeof creditDepositByProductCode>> | null;
+  excess_loan: SettlePaymentResult | null;
+}
+
+type ExcessDestination = { type: 'balance' } | { type: 'deposit'; product_code: string } | { type: 'loan'; loan_id: string };
+
+async function settleLoanPayment(
+  c: PoolClient,
+  loanId: string,
+  amountCents: number,
+  employeeId: string,
+  processedAt: string,
+  paymentMethod: string | null,
+  refPrefix: string,
+  excessDestination: ExcessDestination | null,
+): Promise<SettlePaymentResult> {
+  const loan = await one(c, `SELECT * FROM public.loans WHERE id = $1 FOR UPDATE`, [loanId]);
+  if (!loan) throw new AppError(404, 'Loan not found');
+  if (!['DISBURSED', 'ACTIVE', 'DEFAULTED'].includes(loan.status)) throw new AppError(409, `Loan is ${loan.status}, cannot accept payments`);
+
+  const sched = await rows(
+    c,
+    `SELECT s.*, COALESCE(x.pp,0) AS pp, COALESCE(x.ip,0) AS ip, COALESCE(x.pen,0) AS pen
+       FROM public.loan_schedules s
+       LEFT JOIN (SELECT a.schedule_id, SUM(a.principal_paid) pp, SUM(a.interest_paid) ip, SUM(a.penalty_paid) pen
+                    FROM public.loan_payment_allocations a JOIN public.loan_payments p ON p.id = a.payment_id
+                   WHERE p.status = 'POSTED' GROUP BY a.schedule_id) x ON x.schedule_id = s.id
+      WHERE s.loan_id = $1 AND s.status <> 'PAID' ORDER BY s.installment_number FOR UPDATE OF s`,
+    [loan.id],
+  );
+  if (!sched.length) throw new AppError(409, 'This loan has nothing left to pay');
+
+  const left = sched.map((s) => ({
+    s,
+    pen: cents(s.penalty_due) - cents(s.pen),
+    int: cents(s.interest_due) - cents(s.ip),
+    pri: cents(s.principal_due) - cents(s.pp),
+  }));
+  const [cur, ...future] = left;
+
+  // any credit left over from BEFORE this feature existed (prepaid_credit used to be where an excess
+  // was parked, instead of reducing the balance right away) - fold it in here, once, so nothing is lost
+  const legacyCredit = cents(loan.prepaid_credit);
+  const available0 = legacyCredit + amountCents;
+
+  const payment = await one(
+    c,
+    `INSERT INTO public.loan_payments (loan_id,payment_reference,amount_paid,payment_method,processed_by,processed_branch_code,status)
+     VALUES ($1,$2,$3,$4,$5,$6,'POSTED') RETURNING *`,
+    [loan.id, genRef(refPrefix), amountCents / 100, paymentMethod, employeeId, processedAt],
+  );
+
+  // settle the current (oldest unpaid) installment: penalty -> interest -> principal
+  let available = available0;
+  const pen0 = Math.min(available, cur.pen); available -= pen0;
+  const int0 = Math.min(available, cur.int); available -= int0;
+  const pri0 = Math.min(available, cur.pri); available -= pri0;
+  const curFull = cur.pen - pen0 === 0 && cur.int - int0 === 0 && cur.pri - pri0 === 0;
+  if (pen0 + int0 + pri0 > 0) {
+    await c.query(
+      `INSERT INTO public.loan_payment_allocations (payment_id,schedule_id,principal_paid,interest_paid,penalty_paid) VALUES ($1,$2,$3,$4,$5)`,
+      [payment.id, cur.s.id, pri0 / 100, int0 / 100, pen0 / 100],
     );
-    if (!sched.length) throw new AppError(409, 'This loan has nothing left to pay');
+    await c.query(`UPDATE public.loan_schedules SET status=$1 WHERE id=$2`, [curFull ? 'PAID' : 'PARTIALLY_PAID', cur.s.id]);
+  }
 
-    const left = sched.map((s) => ({
-      s,
-      pen: cents(s.penalty_due) - cents(s.pen),
-      int: cents(s.interest_due) - cents(s.ip),
-      pri: cents(s.principal_due) - cents(s.pp),
-    }));
-    const [cur, ...future] = left;
+  // whatever is left over once the current installment is fully settled is this payment's excess - the
+  // teller ALWAYS decides where it goes: reduce this loan's own remaining balance (recalculating the
+  // schedule), bank it in a deposit product (Savings, Share Capital, Special Deposit, Damayan Deposit, or
+  // Loans Prep), or apply it straight onto another of the member's active loans. Nothing is ever applied
+  // automatically without that choice.
+  const excess = available;
+  const futurePriTotal = future.reduce((t, l) => t + l.pri, 0);
 
-    // the cap: the full remaining balance of the loan exactly as currently billed (every row's
-    // original principal_due/interest_due/penalty_due, unmodified) minus whatever credit is already
-    // sitting on the loan from a previous overpayment
-    const grandTotalRemaining = cur.pen + cur.int + cur.pri + future.reduce((t, l) => t + l.pen + l.int + l.pri, 0);
-    const existingCredit = cents(loan.prepaid_credit);
-    const newMoney = cents(d.amount_paid);
-    if (newMoney > grandTotalRemaining - existingCredit) {
-      throw new AppError(409, `Payment exceeds the remaining balance of ${((grandTotalRemaining - existingCredit) / 100).toFixed(2)}`);
-    }
+  let excessDeposit: Awaited<ReturnType<typeof creditDepositByProductCode>> | null = null;
+  let excessLoan: SettlePaymentResult | null = null;
+  let principalReduction = 0;
 
-    const payment = await one(
-      c,
-      `INSERT INTO public.loan_payments (loan_id,payment_reference,amount_paid,payment_method,processed_by,processed_branch_code,status)
-       VALUES ($1,$2,$3,$4,$5,$6,'POSTED') RETURNING *`,
-      [loan.id, genRef('PAY'), d.amount_paid, d.payment_method ?? null, employeeId, processedAt],
-    );
+  if (excess > 0) {
+    if (!excessDestination)
+      throw new AppError(400, `This payment includes ${(excess / 100).toFixed(2)} more than the current installment needs - choose where that should go`, {
+        code: 'NEEDS_EXCESS_DESTINATION',
+        excess_amount: excess / 100,
+        has_future_installments: future.length > 0,
+      });
 
-    // Settle the current (oldest unpaid) installment only: penalty -> interest -> principal. Any
-    // prepaid credit already on the loan (from a past overpayment) is combined with this payment
-    // first, so it is consumed in order as installments come due - but the schedule row's own
-    // principal_due/interest_due/total_due are never changed, and no later row is ever touched here.
-    let available = existingCredit + newMoney;
-    const pen0 = Math.min(available, cur.pen); available -= pen0;
-    const int0 = Math.min(available, cur.int); available -= int0;
-    const pri0 = Math.min(available, cur.pri); available -= pri0;
-    const curFull = cur.pen - pen0 === 0 && cur.int - int0 === 0 && cur.pri - pri0 === 0;
-    if (pen0 + int0 + pri0 > 0) {
+    if (excessDestination.type === 'balance') {
+      if (!future.length) throw new AppError(400, 'This is the last installment on this loan - there is no further balance to reduce. Choose a deposit or another loan for the excess instead.');
+      if (excess > futurePriTotal) throw new AppError(400, 'This excess is more than enough to pay the loan off completely - choose a deposit or another loan for the leftover instead.');
+      principalReduction = excess;
+      const newRemainingPrincipal = futurePriTotal - principalReduction;
+      const closedOut = newRemainingPrincipal === 0;
+      // recalculate every remaining installment's principal/interest on the new, smaller balance - same
+      // diminishing-balance rule, same number of installments left, just smaller payments from here on
+      // (or, if that exactly exhausts the remaining principal, the loan ends right here)
+      const recalculated = diminishingMonthlyCents(newRemainingPrincipal / 100, Number(loan.interest_rate), future.length);
+      for (let i = 0; i < future.length; i++) {
+        const row = future[i].s;
+        const { principal, interest } = recalculated[i];
+        if (closedOut) {
+          await c.query(`UPDATE public.loan_schedules SET principal_due=$1, interest_due=0, penalty_due=0, total_due=$1, status='PAID' WHERE id=$2`, [row.principal_due, row.id]);
+          await c.query(
+            `INSERT INTO public.loan_payment_allocations (payment_id,schedule_id,principal_paid,interest_paid,penalty_paid) VALUES ($1,$2,$3,0,0)`,
+            [payment.id, row.id, future[i].pri / 100],
+          );
+        } else {
+          await c.query(`UPDATE public.loan_schedules SET principal_due=$1, interest_due=$2, total_due=$3 WHERE id=$4`, [principal / 100, interest / 100, (principal + interest) / 100, row.id]);
+        }
+      }
+      // leave a visible audit trail of *why* the balance moved - shown interleaved with the schedule and
+      // on the printed/reprinted copy, so a member or employee can see exactly when and by how much
       await c.query(
-        `INSERT INTO public.loan_payment_allocations (payment_id,schedule_id,principal_paid,interest_paid,penalty_paid) VALUES ($1,$2,$3,$4,$5)`,
-        [payment.id, cur.s.id, pri0 / 100, int0 / 100, pen0 / 100],
+        `INSERT INTO public.loan_balance_adjustments (loan_id,payment_id,amount,description) VALUES ($1,$2,$3,'Excess Payment')`,
+        [loan.id, payment.id, -(principalReduction / 100)],
       );
-      await c.query(`UPDATE public.loan_schedules SET status=$1 WHERE id=$2`, [curFull ? 'PAID' : 'PARTIALLY_PAID', cur.s.id]);
-    }
-
-    // whatever is left over once the current installment is fully settled is the excess for THIS
-    // payment. By default (or when the teller explicitly asks) it becomes/stays the loan's own running
-    // credit, applied the same way against the next installment that falls due. If the teller instead
-    // chose a deposit destination, it is swept straight into that deposit product (opening the account
-    // if the member doesn't have one yet) and nothing is left as loan credit from this payment.
-    const excess = available;
-    const wantsDeposit = d.excess_destination?.type === 'deposit';
-    let depositCredit: Awaited<ReturnType<typeof creditDepositByProductCode>> | null = null;
-    let newCredit = excess;
-    if (wantsDeposit && excess > 0) {
-      depositCredit = await creditDepositByProductCode(
+    } else if (excessDestination.type === 'deposit') {
+      if (excessDestination.product_code === 'LOANS-PREP') {
+        // Loans Prep only makes sense once THIS loan is actually finished, and when there's no other
+        // active loan of the member's that the money could be put to more immediate use on instead.
+        if (future.length) throw new AppError(400, 'Loans Prep is only available once this loan is fully paid off - choose another destination for now.');
+        const otherActive = await one(c, `SELECT id FROM public.loans WHERE financial_info_id = $1 AND id <> $2 AND status NOT IN ('COMPLETED','CANCELLED') LIMIT 1`, [loan.financial_info_id, loan.id]);
+        if (otherActive) throw new AppError(400, 'This member has another active loan - apply the excess to that loan instead of Loans Prep.');
+      }
+      excessDeposit = await creditDepositByProductCode(
         c,
-        { financial_info_id: loan.financial_info_id, product_code: d.excess_destination!.product_code, amount: excess / 100, ref_prefix: 'LNEXCS', description: `Excess payment - loan ${loan.loan_reference}` },
+        { financial_info_id: loan.financial_info_id, product_code: excessDestination.product_code, amount: excess / 100, ref_prefix: 'LNEXCS', description: `Excess payment - loan ${loan.loan_reference}` },
         employeeId,
         processedAt,
       );
-      newCredit = 0;
+    } else {
+      if (excessDestination.loan_id === loan.id) throw new AppError(400, 'Choose a different loan for the excess - this is the same loan');
+      const target = await one(c, `SELECT financial_info_id FROM public.loans WHERE id = $1`, [excessDestination.loan_id]);
+      if (!target || target.financial_info_id !== loan.financial_info_id) throw new AppError(400, 'That loan does not belong to this member');
+      excessLoan = await settleLoanPayment(c, excessDestination.loan_id, excess, employeeId, processedAt, paymentMethod, 'PAY', null);
     }
+  }
 
-    const outstandingCents = Math.max(0, cents(loan.outstanding_principal) - pri0);
-    const loanComplete = outstandingCents === 0 && !future.length;
-
-    const status = loanComplete ? 'COMPLETED' : loan.status === 'DISBURSED' ? 'ACTIVE' : loan.status;
-    const updatedLoan = await one(
-      c,
-      `UPDATE public.loans SET outstanding_principal=$1, prepaid_credit=$2, status=$3, updated_at=now() WHERE id=$4 RETURNING *`,
-      [outstandingCents / 100, newCredit / 100, status, loan.id],
-    );
-    // the member's updated schedule, straight from the database, so the receipt dialog can offer it for
-    // download/print without a second round trip - it reflects this payment and the remaining balance
-    const schedule = await scheduleWithBalances(c, loan.id);
-    return { payment, loan: { ...updatedLoan, schedule }, excess_deposit: depositCredit };
-  });
+  const outstandingCents = Math.max(0, cents(loan.outstanding_principal) - pri0 - principalReduction);
+  const loanComplete = outstandingCents === 0;
+  const status = loanComplete ? 'COMPLETED' : loan.status === 'DISBURSED' ? 'ACTIVE' : loan.status;
+  const updatedLoan = await one(
+    c,
+    `UPDATE public.loans SET outstanding_principal=$1, prepaid_credit=0, status=$2, updated_at=now() WHERE id=$3 RETURNING *`,
+    [outstandingCents / 100, status, loan.id],
+  );
+  return { payment, loan: updatedLoan, excess_deposit: excessDeposit, excess_loan: excessLoan };
 }
 
 /**

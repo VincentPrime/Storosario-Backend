@@ -347,6 +347,40 @@ export async function creditDepositByProductCode(
   return { transaction: t, account: { id: acc.id, account_number: acc.account_number, product_code: product.product_code, product_name: product.product_name }, balance: await balanceOf(c, acc.id) };
 }
 
+/**
+ * System-initiated debit of a member's deposit account for some product - the counterpart to
+ * creditDepositByProductCode(), used the same way (no reference-no uniqueness check, no min/max rule,
+ * since there's no teller-typed deposit slip here). Unlike a normal withdrawal, this bypasses
+ * withdraw_enabled entirely - it's not something a teller initiated, so that flag (which only governs the
+ * teller-facing withdrawal screen) doesn't apply. Returns null if the member has no such account yet, or
+ * it has nothing in it - there's simply nothing to debit, which is a normal, silent no-op here.
+ */
+export async function debitDepositByProductCode(
+  c: PoolClient,
+  d: { financial_info_id: string; product_code: string; amount: number; ref_prefix: string; description: string },
+  employeeId: string,
+  processedAt: string,
+) {
+  const product = await one(c, `SELECT * FROM public.deposit_products WHERE product_code = $1 AND is_active`, [d.product_code]);
+  if (!product) return null;
+  const acc = await one(c, `SELECT * FROM public.deposit_accounts WHERE financial_info_id = $1 AND product_id = $2 AND status = 'ACTIVE' ORDER BY created_at LIMIT 1 FOR UPDATE`, [d.financial_info_id, product.id]);
+  if (!acc) return null;
+  const bal = await balanceOf(c, acc.id);
+  if (bal <= 0 || d.amount <= 0) return null;
+
+  const type = await one(c, `SELECT id FROM public.deposit_transaction_types WHERE is_active AND balance_direction = -1 ORDER BY (transaction_code = 'WITHDRAWAL') DESC, transaction_code LIMIT 1`);
+  if (!type) throw new AppError(500, 'No withdrawal transaction type is set up (run the database migrations)');
+
+  const amount = Math.min(bal, d.amount);
+  const t = await one(
+    c,
+    `INSERT INTO public.deposit_transactions (account_id,transaction_type_id,reference_no,amount,processed_by,processed_branch_code,status,description)
+     VALUES ($1,$2,$3,$4,$5,$6,'POSTED',$7) RETURNING *`,
+    [acc.id, type.id, genRef(d.ref_prefix), amount, employeeId, processedAt, d.description],
+  );
+  return { transaction: t, account: { id: acc.id, account_number: acc.account_number, product_code: product.product_code, product_name: product.product_name }, balance: await balanceOf(c, acc.id) };
+}
+
 /** One call for the cash member page: profile, balances, and the deposit + withdrawal history of ALL the member's accounts. */
 export async function memberOverview(db: Pool, financialInfoId: string, q: Request['query']) {
   const { limit, offset } = paging(q);
