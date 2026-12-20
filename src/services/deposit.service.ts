@@ -394,17 +394,28 @@ export async function memberOverview(db: Pool, financialInfoId: string, q: Reque
   if (!member) throw new AppError(404, 'Member not found');
   const summary = await one(db, `SELECT * FROM public.users_financial_summary WHERE financial_info_id = $1`, [financialInfoId]);
   const transactions = await memberTransactions(db, financialInfoId, q);
-  return { member, summary, transactions };
+  // so the cash desk can offer "Print passbook" per loan without switching over to the Loans module
+  const loans = await rows(
+    db,
+    `SELECT l.id, l.loan_reference, l.term_months, l.status, l.outstanding_principal, lp.product_name
+       FROM public.loans l JOIN public.loan_products lp ON lp.id = l.loan_product_id
+      WHERE l.financial_info_id = $1 ORDER BY l.created_at DESC`,
+    [financialInfoId],
+  );
+  return { member, summary, transactions, loans };
 }
 
 /**
- * The member's full ledger: every deposit, withdrawal AND loan payment across all of their accounts
- * and loans, newest first - one combined history instead of having to check deposits and loans
- * separately. type = deposit | withdrawal | loan_payment | (all, when omitted).
+ * The member's full ledger: every deposit, withdrawal, loan payment, AND loan collection (Service Fee /
+ * CISP / PARAMOUNT, taken out at release) across all of their accounts and loans, newest first - one
+ * combined history instead of having to check deposits and loans separately. A loan collection is shown
+ * here for a full transaction history, but it is NOT a deposit/withdrawal: it never touched (and isn't
+ * counted in) any deposit product's balance. type = deposit | withdrawal | loan_payment | loan_collection |
+ * (all, when omitted).
  */
 export function memberTransactions(db: Pool, financialInfoId: string, q: Request['query']) {
   const { limit, offset } = paging(q);
-  const kind = ['deposit', 'withdrawal', 'loan_payment'].includes(String(q.type)) ? String(q.type) : null;
+  const kind = ['deposit', 'withdrawal', 'loan_payment', 'loan_collection'].includes(String(q.type)) ? String(q.type) : null;
   return rows(
     db,
     `SELECT * FROM (
@@ -426,6 +437,18 @@ export function memberTransactions(db: Pool, financialInfoId: string, q: Request
          FROM public.loan_payments lp
          JOIN public.loans l ON l.id = lp.loan_id
         WHERE l.financial_info_id = $1
+
+        UNION ALL
+
+       SELECT ce.id, ('Loan ' || l.loan_reference) AS reference_no, ce.amount, 'POSTED' AS status, ce.collected_at AS transaction_date, NULL AS processed_branch_code,
+              NULL AS description,
+              (CASE ce.collection_type WHEN 'SERVICE_FEE' THEN 'Service Fee' WHEN 'CISP' THEN 'Loan Insurance (CISP)' ELSE 'Loan Insurance (PARAMOUNT)' END) AS transaction_name,
+              -1 AS balance_direction,
+              ('Loan ' || l.loan_reference) AS product_name, NULL AS account_number,
+              'loan_collection' AS kind
+         FROM public.loan_collection_entries ce
+         JOIN public.loans l ON l.id = ce.loan_id
+        WHERE ce.financial_info_id = $1
      ) t
      WHERE ($4::text IS NULL OR t.kind = $4)
      ORDER BY t.transaction_date DESC, t.reference_no DESC LIMIT $2 OFFSET $3`,

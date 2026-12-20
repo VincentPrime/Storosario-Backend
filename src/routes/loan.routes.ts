@@ -32,10 +32,17 @@ r.post('/applications/:id/action', validate(applicationAction), applicationAbili
 r.post('/payments', authorize('teller', 'admin'), validate(loanPaymentCreate), locate('body', 'loan_id', 'loans'), c.recordPayment);
 r.post('/schedules/mark-overdue', authorize('admin'), c.markOverdue);
 
+// Service Fee / CISP / PARAMOUNT accumulated collections - Accounting only, on top of this router's own
+// broader authorize() above (so loans/teller/gm/admin never reach this even though they reach everything
+// else in this router). Declared before the generic '/:id' below, the same way '/applications/gm/pending'
+// is declared before '/applications/:id'.
+r.get('/collections', authorize('accounting'), c.collections);
+
 r.get('/', locate('query', 'financial_info_id', 'users_financial_info'), c.listLoans);
 r.get('/:id', locate('params', 'id', 'loans'), c.getLoan);
 // CDA Truth-in-Lending disclosure (total loan amount, finance charge, net proceeds, finance-charge %)
 r.get('/:id/disclosure', locate('params', 'id', 'loans'), c.loanDisclosure);
 r.post('/:id/disburse', loanAbility('release'), locate('params', 'id', 'loans'), c.disburse);
 r.get('/:id/payments', locate('params', 'id', 'loans'), c.listPayments);
+r.get('/:id/passbook', locate('params', 'id', 'loans'), c.passbook);
 export default r;

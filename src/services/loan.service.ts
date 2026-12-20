@@ -2,7 +2,7 @@ import { Request } from 'express';
 import { Pool, PoolClient } from 'pg';
 import { fanOut, one, rows, withTransaction } from '../config/db';
 import { AppError } from '../utils/AppError';
-import { buildUpdate, cents, genRef, paging, today } from '../utils/helpers';
+import { ageFromBirthday, buildUpdate, cents, genRef, paging, round2, today } from '../utils/helpers';
 import { buildSchedule, diminishingMonthlyCents } from '../utils/loanCalc';
 import { previewPayments } from '../utils/loanPreview';
 import { creditDepositByProductCode, creditLoanDisbursement, debitDepositByProductCode } from './deposit.service';
@@ -45,11 +45,71 @@ async function assertNoSameTypeLoan(c: PoolClient, financialInfoId: string, loan
   if (existingLoan) throw new AppError(409, `This member already has an active ${productName} - it must be fully paid before another ${productName} can be applied for`);
 }
 
-/** What the member would pay, for monthly, semi-monthly and weekly payments. Nothing is saved. */
-export async function previewLoan(db: Pool, d: { loan_product_id: string; amount: number; term: number }) {
+export interface Deductions {
+  age: number | null;
+  retention_rate_pct: number;
+  retention_amount: number;
+  insurance_provider: 'CISP' | 'PARAMOUNT' | null;
+  insurance_rate_pct: number | null;
+  insurance_amount: number;
+  service_fee_rate_pct: number | null;
+  service_fee_amount: number;
+  /** requested/principal amount minus all three of the above - what actually lands in the member's
+   *  Savings at release (Retention is credited separately, to Special Deposit; Insurance and Service Fee
+   *  are simply collected/recorded, never deposited anywhere). */
+  net_proceeds: number;
+}
+
+/**
+ * Fixed Retention (always 2% of the amount - only the resulting peso amount can be overridden, never the
+ * rate), Loan Insurance (CISP for a member 64 or under, PARAMOUNT for 65-69, none at all from 70 on -
+ * looked up from the member's birthday on file), and Service Fee (by term alone) - the three deductions
+ * every loan carries, computed the same way whether this is just a preview or a real application.
+ */
+async function computeDeductions(c: Pool | PoolClient, financialInfoId: string, amount: number, term: number, retentionOverride?: number | null): Promise<Deductions> {
+  const member = await one(
+    c,
+    `SELECT p.birthday FROM public.users_financial_info fi JOIN public.users_info_profile p ON p.id = fi.users_id WHERE fi.id = $1`,
+    [financialInfoId],
+  );
+  const age = ageFromBirthday(member?.birthday);
+
+  const retention_rate_pct = 2;
+  const retention_amount = retentionOverride != null ? round2(Number(retentionOverride)) : round2((amount * retention_rate_pct) / 100);
+
+  const insurance_provider: 'CISP' | 'PARAMOUNT' | null = age == null ? null : age <= 64 ? 'CISP' : age <= 69 ? 'PARAMOUNT' : null;
+  let insurance_rate_pct: number | null = null;
+  let insurance_amount = 0;
+  if (insurance_provider) {
+    const rate = await one(c, `SELECT rate_pct FROM public.loan_deduction_rates WHERE deduction_type = $1 AND term_months = $2`, [insurance_provider, term]);
+    if (rate) {
+      insurance_rate_pct = Number(rate.rate_pct);
+      insurance_amount = round2((amount * insurance_rate_pct) / 100);
+    }
+  }
+
+  const feeRate = await one(c, `SELECT rate_pct FROM public.loan_deduction_rates WHERE deduction_type = 'SERVICE_FEE' AND term_months = $1`, [term]);
+  const service_fee_rate_pct = feeRate ? Number(feeRate.rate_pct) : null;
+  const service_fee_amount = feeRate ? round2((amount * service_fee_rate_pct!) / 100) : 0;
+
+  const net_proceeds = round2(amount - retention_amount - insurance_amount - service_fee_amount);
+  return { age, retention_rate_pct, retention_amount, insurance_provider, insurance_rate_pct, insurance_amount, service_fee_rate_pct, service_fee_amount, net_proceeds };
+}
+
+/** What the member would pay, for monthly, semi-monthly and weekly payments, plus the Retention/Insurance/
+ *  Service Fee deductions and net proceeds they'd actually receive. Nothing is saved. */
+export async function previewLoan(db: Pool, d: { loan_product_id: string; amount: number; term: number; financial_info_id: string }) {
   const p = await one(db, `SELECT * FROM public.loan_products WHERE id = $1`, [d.loan_product_id]);
   assertApplicable(p, d.amount, d.term);
-  return { product: { id: p.id, product_name: p.product_name, interest_rate: Number(p.interest_rate) }, amount: d.amount, term: d.term, rows: previewPayments(d.amount, Number(p.interest_rate), d.term) };
+  const deductions = await computeDeductions(db, d.financial_info_id, d.amount, d.term);
+  const netDeductions = deductions.retention_amount + deductions.insurance_amount + deductions.service_fee_amount;
+  return {
+    product: { id: p.id, product_name: p.product_name, interest_rate: Number(p.interest_rate) },
+    amount: d.amount,
+    term: d.term,
+    deductions,
+    rows: previewPayments(d.amount, Number(p.interest_rate), d.term, today(), netDeductions),
+  };
 }
 
 // ---- products & interest methods
@@ -152,14 +212,19 @@ export async function createApplication(db: Pool, d: any, employeeId: string) {
       approvedBy3Id = gm.id;
     }
 
+    // Fixed Retention is always 2% - d.fixed_retention is never read any more, so a client can no longer
+    // change the rate. The resulting peso AMOUNT is still the one thing a loan officer can override.
+    const deductions = await computeDeductions(c, d.financial_info_id, d.requested_amount, d.requested_term, d.retention_amount);
+
     // filing an application submits it for review right away - there is no separate "Start Review" step
     // any more, so it starts life already in UNDER_REVIEW, ready and waiting in the Supervisor's queue.
     const app = await one(
       c,
       `INSERT INTO public.loan_applications
-         (financial_info_id,loan_product_id,application_no,requested_amount,requested_term,payment_frequency,fixed_retention,processed_by,remarks,
-          approved_by_1_id,approved_by_2_id,approved_by_3_id,gm_required,status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11,$12,'UNDER_REVIEW') RETURNING *`,
+         (financial_info_id,loan_product_id,application_no,requested_amount,requested_term,payment_frequency,fixed_retention,
+          retention_amount,insurance_provider,insurance_rate_pct,insurance_amount,service_fee_rate_pct,service_fee_amount,
+          processed_by,remarks,approved_by_1_id,approved_by_2_id,approved_by_3_id,gm_required,status)
+       VALUES ($1,$2,$3,$4,$5,$6,2,$7,$8,$9,$10,$11,$12,$13,$14,$15,NULL,$16,$17,'UNDER_REVIEW') RETURNING *`,
       [
         d.financial_info_id,
         d.loan_product_id,
@@ -167,7 +232,12 @@ export async function createApplication(db: Pool, d: any, employeeId: string) {
         d.requested_amount,
         d.requested_term,
         d.payment_frequency ?? 'MONTHLY',
-        d.fixed_retention ?? 2,
+        deductions.retention_amount,
+        deductions.insurance_provider,
+        deductions.insurance_rate_pct,
+        deductions.insurance_amount,
+        deductions.service_fee_rate_pct,
+        deductions.service_fee_amount,
         employeeId,
         d.remarks ?? null,
         approvedBy1Id,
@@ -279,8 +349,9 @@ export async function actOnApplication(db: Pool, id: string, action: string, rem
       loan = await one(
         c,
         `INSERT INTO public.loans (application_id,financial_info_id,loan_product_id,loan_reference,principal_amount,interest_rate,interest_method_id,term_months,loan_date,outstanding_principal,status,
-                                    payment_frequency,fixed_retention,approved_by_1_id,approved_by_2_id,approved_by_3_id,gm_required)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$5,'APPROVED_FOR_RELEASING',$10,$11,$12,$13,$14,$15) RETURNING *`,
+                                    payment_frequency,fixed_retention,retention_amount,insurance_provider,insurance_rate_pct,insurance_amount,service_fee_rate_pct,service_fee_amount,
+                                    approved_by_1_id,approved_by_2_id,approved_by_3_id,gm_required)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$5,'APPROVED_FOR_RELEASING',$10,2,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) RETURNING *`,
         [
           app.id,
           app.financial_info_id,
@@ -294,7 +365,15 @@ export async function actOnApplication(db: Pool, id: string, action: string, rem
           app.requested_term,
           today(),
           app.payment_frequency,
-          app.fixed_retention,
+          // the deduction snapshot computed at filing time is carried over as-is, so what a member was
+          // actually told (and what prints on the Loan Application) is exactly what's deducted at release,
+          // even if the rate tables are edited in between
+          app.retention_amount,
+          app.insurance_provider,
+          app.insurance_rate_pct,
+          app.insurance_amount,
+          app.service_fee_rate_pct,
+          app.service_fee_amount,
           app.approved_by_1_id,
           updated.approved_by_2_id,
           approvedBy3Id,
@@ -392,8 +471,9 @@ export async function getLoan(db: Pool, id: string) {
 /**
  * The Truth-in-Lending disclosure CDA Memorandum Circular 2012-05 requires for every loan: the total
  * loan amount, the finance charge (total interest over the whole term), the net proceeds actually
- * released to the member, and the percentage the finance charge bears to the loan amount. This product
- * deducts nothing from the principal at disbursement, so net proceeds always equal the principal amount.
+ * released to the member, and the percentage the finance charge bears to the loan amount. Net proceeds
+ * are the principal less Fixed Retention, Loan Insurance and Service Fee - whatever was actually deducted
+ * for this specific loan, from the same snapshot columns disburseLoan() used at release.
  *
  * Figures come straight from the loan's own persisted schedule (not re-derived from the product's
  * current rate), so this always matches exactly what the member was actually billed, even if the
@@ -403,6 +483,7 @@ export async function loanDisclosure(db: Pool, id: string) {
   const loan = await one(
     db,
     `SELECT l.id, l.loan_reference, l.principal_amount, l.interest_rate, l.term_months, l.loan_date, l.status,
+            l.retention_amount, l.insurance_provider, l.insurance_rate_pct, l.insurance_amount, l.service_fee_rate_pct, l.service_fee_amount,
             lp.product_name, m.method_name, (p.firstname || ' ' || p.lastname) AS member_name, p.acct_no
        FROM public.loans l
        JOIN public.loan_products lp ON lp.id = l.loan_product_id
@@ -423,7 +504,12 @@ export async function loanDisclosure(db: Pool, id: string) {
     const agg = await one(db, `SELECT COALESCE(SUM(interest_due), 0) AS total_interest FROM public.loan_schedules WHERE loan_id = $1`, [id]);
     totalInterest = Number(agg.total_interest);
   }
-  const netProceeds = principal;
+  const retentionAmount = Number(loan.retention_amount ?? 0);
+  const insuranceAmount = Number(loan.insurance_amount ?? 0);
+  const serviceFeeAmount = Number(loan.service_fee_amount ?? 0);
+  // Retention, Loan Insurance and Service Fee all come out of the principal before it reaches the member -
+  // this used to be hardcoded to the full principal, which was wrong the moment any deduction applied.
+  const netProceeds = round2(principal - retentionAmount - insuranceAmount - serviceFeeAmount);
   const totalPayable = principal + totalInterest;
   const financeChargePct = principal > 0 ? (totalInterest / principal) * 100 : 0;
   return {
@@ -442,6 +528,12 @@ export async function loanDisclosure(db: Pool, id: string) {
     total_finance_charge: totalInterest,
     total_payable: totalPayable,
     net_proceeds: netProceeds,
+    retention_amount: retentionAmount,
+    insurance_provider: loan.insurance_provider,
+    insurance_rate_pct: loan.insurance_rate_pct != null ? Number(loan.insurance_rate_pct) : null,
+    insurance_amount: insuranceAmount,
+    service_fee_rate_pct: loan.service_fee_rate_pct != null ? Number(loan.service_fee_rate_pct) : null,
+    service_fee_amount: serviceFeeAmount,
     finance_charge_pct: financeChargePct,
   };
 }
@@ -469,7 +561,45 @@ export async function disburseLoan(db: Pool, id: string, employeeId: string, pro
         [id, s.installment_number, s.due_date, s.principal_due, s.interest_due, s.total_due],
       );
     }
-    const credit = await creditLoanDisbursement(c, { financial_info_id: loan.financial_info_id, amount: Number(loan.principal_amount), loan_reference: loan.loan_reference }, employeeId, processedAt);
+    // Fixed Retention, Loan Insurance and Service Fee all come out of the principal before the member ever
+    // sees it: the member's Savings is credited with what's left over, and Retention is separately
+    // credited to the member's Special Deposit (Insurance and Service Fee are just collected/recorded -
+    // never deposited anywhere, per how the cooperative actually handles them).
+    const retentionAmount = Number(loan.retention_amount ?? 0);
+    const insuranceAmount = Number(loan.insurance_amount ?? 0);
+    const serviceFeeAmount = Number(loan.service_fee_amount ?? 0);
+    const netToSavings = round2(Number(loan.principal_amount) - retentionAmount - insuranceAmount - serviceFeeAmount);
+    const credit = await creditLoanDisbursement(c, { financial_info_id: loan.financial_info_id, amount: netToSavings, loan_reference: loan.loan_reference }, employeeId, processedAt);
+    let retentionCredit = null;
+    if (retentionAmount > 0) {
+      retentionCredit = await creditDepositByProductCode(
+        c,
+        { financial_info_id: loan.financial_info_id, product_code: 'SPEC-DEP', amount: retentionAmount, ref_prefix: 'RETAIN', description: `Fixed retention - ${loan.loan_reference}` },
+        employeeId,
+        processedAt,
+      );
+    }
+
+    // Service Fee and Loan Insurance (CISP/PARAMOUNT) are collected, not deposited into any account - but
+    // they still get their own ledger entry (loan_collection_entries), visible on the member's ledger
+    // for transaction history and totalled up for Accounting, kept entirely separate from every deposit
+    // product's balance (Savings/Special Deposit/Share Capital/...).
+    // (collected_at is left to its own default of now() - this function's own "processedAt" parameter is
+    // actually the active branch code, not a timestamp, the same way creditDepositByProductCode uses it)
+    if (insuranceAmount > 0 && loan.insurance_provider) {
+      await c.query(
+        `INSERT INTO public.loan_collection_entries (loan_id, financial_info_id, collection_type, amount, rate_pct, processed_by)
+         VALUES ($1,$2,$3,$4,$5,$6)`,
+        [loan.id, loan.financial_info_id, loan.insurance_provider, insuranceAmount, loan.insurance_rate_pct, employeeId],
+      );
+    }
+    if (serviceFeeAmount > 0) {
+      await c.query(
+        `INSERT INTO public.loan_collection_entries (loan_id, financial_info_id, collection_type, amount, rate_pct, processed_by)
+         VALUES ($1,$2,'SERVICE_FEE',$3,$4,$5)`,
+        [loan.id, loan.financial_info_id, serviceFeeAmount, loan.service_fee_rate_pct, employeeId],
+      );
+    }
 
     // Loans Prep: if this member banked money when a previous loan of theirs was paid off in full, apply
     // up to this new loan's principal against it right away - they still receive the full amount they
@@ -520,11 +650,120 @@ export async function disburseLoan(db: Pool, id: string, employeeId: string, pro
       [start, sched[sched.length - 1].due_date, outstandingPrincipal, id],
     );
     const schedule = await scheduleWithBalances(c, id);
-    return { loan: updated, schedule, credit, loans_prep_applied: loansPrepApplied };
+    return { loan: updated, schedule, credit, retention_credit: retentionCredit, loans_prep_applied: loansPrepApplied };
   });
 }
 
 // ---- payments
+/**
+ * Everything needed to print a physical passbook page for a loan on the cash desk's Epson LX-310: the
+ * header figures (Term / current MPAY / current Due Date / Loan Type) and one row per POSTED payment
+ * (Date, M.Payment, running principal Balance After, the loan's own Reference, that payment's own
+ * Reference, and who processed it) - the teller then picks which dates actually go on the page.
+ */
+export async function loanPassbook(db: Pool, loanId: string) {
+  const loan = await one(
+    db,
+    `SELECT l.id, l.loan_reference, l.term_months, l.principal_amount, l.retention_amount, l.insurance_provider,
+            l.insurance_amount, l.service_fee_amount, lp.product_name,
+            (SELECT COALESCE(SUM(interest_due), 0) FROM public.loan_schedules WHERE loan_id = l.id) AS total_interest
+       FROM public.loans l JOIN public.loan_products lp ON lp.id = l.loan_product_id WHERE l.id = $1`,
+    [loanId],
+  );
+  if (!loan) throw new AppError(404, 'Loan not found');
+
+  // the next (oldest unpaid) installment is what the passbook header calls the current MPAY/Due Date -
+  // once every installment is PAID, fall back to the last one so the header still shows something sensible
+  const current = await one(
+    db,
+    `SELECT due_date, total_due FROM public.loan_schedules WHERE loan_id = $1 AND status <> 'PAID' ORDER BY installment_number ASC LIMIT 1`,
+    [loanId],
+  );
+  const last = current ?? (await one(db, `SELECT due_date, total_due FROM public.loan_schedules WHERE loan_id = $1 ORDER BY installment_number DESC LIMIT 1`, [loanId]));
+
+  // one row per posted payment, oldest first, with the principal paid (direct allocation + any "balance"
+  // destination adjustment tied to that same payment) folded in so a running balance can be kept alongside
+  const paymentRows = await rows(
+    db,
+    `SELECT p.id, p.payment_reference, p.payment_date, p.amount_paid, e.firstname, e.lastname,
+            COALESCE((SELECT SUM(a.principal_paid) FROM public.loan_payment_allocations a WHERE a.payment_id = p.id), 0)
+              - COALESCE((SELECT SUM(adj.amount) FROM public.loan_balance_adjustments adj WHERE adj.payment_id = p.id), 0) AS principal_reduction
+       FROM public.loan_payments p
+       LEFT JOIN public.employee_profiles e ON e.id = p.processed_by
+      WHERE p.loan_id = $1 AND p.status = 'POSTED'
+      ORDER BY p.payment_date ASC`,
+    [loanId],
+  );
+
+  let balance = Number(loan.principal_amount);
+  const paymentLines = paymentRows.map((p) => {
+    balance = round2(balance - Number(p.principal_reduction));
+    return {
+      id: p.id,
+      date: p.payment_date,
+      amount_paid: Number(p.amount_paid),
+      balance_after: balance,
+      loan_reference: loan.loan_reference,
+      payment_reference: p.payment_reference,
+      teller_name: p.firstname ? `${p.firstname} ${p.lastname}` : null,
+    };
+  });
+
+  const retentionAmount = Number(loan.retention_amount ?? 0);
+  const insuranceAmount = Number(loan.insurance_amount ?? 0);
+  const serviceFeeAmount = Number(loan.service_fee_amount ?? 0);
+  return {
+    loan: {
+      id: loan.id,
+      loan_reference: loan.loan_reference,
+      term_months: loan.term_months,
+      product_name: loan.product_name,
+      // everything a "New Passbook" first page needs to pre-print, with no transactions to pick yet
+      released_amount: Number(loan.principal_amount),
+      interest_amount: Number(loan.total_interest),
+      total_obligation: round2(Number(loan.principal_amount) + Number(loan.total_interest)),
+      retention_amount: retentionAmount,
+      insurance_provider: loan.insurance_provider,
+      insurance_amount: insuranceAmount,
+      service_fee_amount: serviceFeeAmount,
+      total_deductions: round2(retentionAmount + insuranceAmount + serviceFeeAmount),
+      net_proceeds: round2(Number(loan.principal_amount) - retentionAmount - insuranceAmount - serviceFeeAmount),
+    },
+    mpay: last ? Number(last.total_due) : null,
+    due_date: last ? last.due_date : null,
+    rows: paymentLines.reverse(), // newest first, same convention as listPayments
+  };
+}
+
+/**
+ * Accounting-only: accumulated Service Fee / CISP / PARAMOUNT collections, each kept separate from the
+ * other and from every deposit product (Savings/Special Deposit/Share Capital/...) - these were never
+ * deposited anywhere, only collected at release, so this (and the member's own ledger) is the only place
+ * they're ever visible as a trail. type filters to one category; omitted returns all three plus totals.
+ */
+export async function loanCollections(db: Pool, type?: string) {
+  const validType = type && ['SERVICE_FEE', 'CISP', 'PARAMOUNT'].includes(type) ? type : null;
+  const totals = await rows(db, `SELECT collection_type, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count FROM public.loan_collection_entries GROUP BY collection_type`);
+  const entries = await rows(
+    db,
+    `SELECT ce.id, ce.collection_type, ce.amount, ce.rate_pct, ce.collected_at, l.loan_reference,
+            (p.firstname || ' ' || p.lastname) AS member_name, p.acct_no
+       FROM public.loan_collection_entries ce
+       JOIN public.loans l ON l.id = ce.loan_id
+       JOIN public.users_financial_info fi ON fi.id = ce.financial_info_id
+       JOIN public.users_info_profile p ON p.id = fi.users_id
+      WHERE ($1::text IS NULL OR ce.collection_type = $1)
+      ORDER BY ce.collected_at DESC
+      LIMIT 500`,
+    [validType],
+  );
+  const byType = (t: string) => totals.find((r) => r.collection_type === t) ?? { total: 0, count: 0 };
+  return {
+    totals: { SERVICE_FEE: Number(byType('SERVICE_FEE').total), CISP: Number(byType('CISP').total), PARAMOUNT: Number(byType('PARAMOUNT').total) },
+    entries,
+  };
+}
+
 export const listPayments = (db: Pool, loanId: string) =>
   rows(
     db,
@@ -615,6 +854,19 @@ async function settleLoanPayment(
   // was parked, instead of reducing the balance right away) - fold it in here, once, so nothing is lost
   const legacyCredit = cents(loan.prepaid_credit);
   const available0 = legacyCredit + amountCents;
+
+  // No more partial payments: whatever is still owed on the current (oldest unpaid) installment -
+  // penalty, interest and principal together - must be covered in full by this one payment (plus any
+  // leftover legacy credit). This applies the same way whether the payment lands here directly or arrives
+  // as an excess routed onto another of the member's loans, so there's no way around the rule either way.
+  const curDueTotal = cur.pen + cur.int + cur.pri;
+  if (available0 < curDueTotal) {
+    throw new AppError(400, `This payment is less than the full amount currently due (₱${(curDueTotal / 100).toFixed(2)}) - partial payments are not accepted. Pay the full amount due, or more.`, {
+      code: 'UNDERPAYMENT',
+      amount_due: curDueTotal / 100,
+      amount_paid: amountCents / 100,
+    });
+  }
 
   const payment = await one(
     c,

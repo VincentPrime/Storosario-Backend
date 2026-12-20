@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 import type { BranchConfig } from '../config/branches';
 
-export type EmployeeRole = 'loans' | 'accounting' | 'teller' | 'gm' | 'admin' | 'superadmin';
+export type EmployeeRole = 'loans' | 'accounting' | 'teller' | 'gm' | 'admin' | 'superadmin' | 'marketing';
 export type LoanLevel = 'supervisor' | 'regular';
 export type LoanAccess = 'supervisor' | 'process' | 'release' | 'both';
 export type CashAccess = 'supervisor' | 'withdraw' | 'deposit' | 'both';

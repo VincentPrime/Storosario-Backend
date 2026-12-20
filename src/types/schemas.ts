@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 const uuid = z.string().uuid();
 const money = z.number().nonnegative();
-export const roleEnum = z.enum(['loans', 'accounting', 'teller', 'gm', 'admin', 'superadmin']);
+export const roleEnum = z.enum(['loans', 'accounting', 'teller', 'gm', 'admin', 'superadmin', 'marketing']);
 
 export const loginSchema = z.object({ username: z.string().min(1), password: z.string().min(1) });
 
@@ -185,13 +185,9 @@ export const applicationCreate = z.object({
   requested_amount: z.number().positive(),
   requested_term: z.number().int().positive(),
   payment_frequency: z.enum(['MONTHLY', 'WEEKLY', 'SEMI_MONTHLY']).default('MONTHLY'),
-  // Fixed Retention %, default 2. Editable by whoever files the application.
-  fixed_retention: z
-    .number()
-    .min(0, 'Cannot be negative')
-    .max(100, 'Cannot be more than 100%')
-    .refine((v) => Math.abs(v * 100 - Math.round(v * 100)) < 1e-6, 'At most 2 decimal places')
-    .default(2),
+  // Fixed Retention is always 2% - the RATE can no longer be chosen. Only the resulting peso amount can be
+  // overridden (defaults to 2% of requested_amount, computed server-side, when this is left out).
+  retention_amount: z.number().min(0, 'Cannot be negative').optional(),
   // Only honored when the filer is a loans supervisor choosing someone else as "Approved By" #1;
   // everyone else always gets their own name there, regardless of what is sent.
   approved_by_1_id: uuid.optional(),
@@ -242,4 +238,5 @@ export const loanPreview = z.object({
   loan_product_id: uuid,
   amount: z.number().positive(),
   term: z.number().int().positive(),
+  financial_info_id: uuid,
 });

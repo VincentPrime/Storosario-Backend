@@ -59,4 +59,6 @@ export const recordPayment = asyncHandler(async (req, res) => {
   send(res, r, 201);
 });
 export const listPayments = asyncHandler(async (req, res) => send(res, await svc.listPayments(req.db, req.params.id)));
+export const passbook = asyncHandler(async (req, res) => send(res, await svc.loanPassbook(req.db, req.params.id)));
+export const collections = asyncHandler(async (req, res) => send(res, await svc.loanCollections(req.db, req.query.type as string | undefined)));
 export const markOverdue = asyncHandler(async (req, res) => send(res, await svc.markOverdue(req.db)));

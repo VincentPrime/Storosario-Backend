@@ -24,6 +24,18 @@ export function addDays(iso: string, n: number): string {
 
 export const cents = (v: unknown) => Math.round(Number(v) * 100);
 
+/** Age today (or as of `asOf`, default today) from a 'YYYY-MM-DD' birthday - null if there is none on file. */
+export function ageFromBirthday(birthday: string | null | undefined, asOf: string = today()): number | null {
+  if (!birthday) return null;
+  const [by, bm, bd] = birthday.slice(0, 10).split('-').map(Number);
+  const [ay, am, ad] = asOf.split('-').map(Number);
+  let age = ay - by;
+  if (am < bm || (am === bm && ad < bd)) age--;
+  return age;
+}
+
+export const round2 = (v: number) => Math.round(v * 100) / 100;
+
 export function paging(query: Request['query']) {
   const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 200);
   const page = Math.max(Number(query.page) || 1, 1);

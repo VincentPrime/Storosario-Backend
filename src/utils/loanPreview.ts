@@ -28,7 +28,7 @@ export interface PreviewRow {
   final_payment: number;
   total_interest: number;
   total_payable: number;
-  /** the amount actually released to the member - this product deducts nothing from principal at disbursement */
+  /** the amount actually released to the member, after Fixed Retention, Loan Insurance and Service Fee */
   net_proceeds: number;
   /** what the CDA Truth-in-Lending disclosure calls "the percentage that the finance charge bears to
    * the total amount of the loan" (total_interest / principal * 100) */
@@ -55,7 +55,7 @@ export interface PreviewRow {
  * Due dates are projected from `startDate` (today, by default) one period apart - they are only a preview.
  * The real due dates are fixed when the loan is approved and disbursed.
  */
-export function previewPayments(principal: number, annualRatePct: number, months: number, startDate: string = today()): PreviewRow[] {
+export function previewPayments(principal: number, annualRatePct: number, months: number, startDate: string = today(), netDeductions = 0): PreviewRow[] {
   const monthly = diminishingMonthlyCents(principal, annualRatePct, months);
   const totalInterest = monthly.reduce((t, m) => t + m.interest, 0);
   const P = Math.round(principal * 100);
@@ -94,7 +94,8 @@ export function previewPayments(principal: number, annualRatePct: number, months
       final_payment: schedule[schedule.length - 1].payment,
       total_interest: totalInterest / 100,
       total_payable: (P + totalInterest) / 100,
-      net_proceeds: principal,
+      // Retention, Loan Insurance and Service Fee all come out before the member ever sees the money
+      net_proceeds: Math.round((principal - netDeductions) * 100) / 100,
       finance_charge_pct: (totalInterest / P) * 100,
       basis: frequency === 'MONTHLY' ? 'sheet' : 'provisional',
     };
