@@ -415,7 +415,7 @@ export async function memberOverview(db: Pool, financialInfoId: string, q: Reque
  */
 export function memberTransactions(db: Pool, financialInfoId: string, q: Request['query']) {
   const { limit, offset } = paging(q);
-  const kind = ['deposit', 'withdrawal', 'loan_payment', 'loan_collection'].includes(String(q.type)) ? String(q.type) : null;
+  const kind = ['deposit', 'withdrawal', 'loan_payment', 'loan_collection', 'loan_transfer'].includes(String(q.type)) ? String(q.type) : null;
   return rows(
     db,
     `SELECT * FROM (
@@ -449,6 +449,20 @@ export function memberTransactions(db: Pool, financialInfoId: string, q: Request
          FROM public.loan_collection_entries ce
          JOIN public.loans l ON l.id = ce.loan_id
         WHERE ce.financial_info_id = $1
+
+        UNION ALL
+
+       -- Loan Payoff Using Another Loan: one neutral ledger line per transfer - no deposit/withdrawal of
+       -- the member's own money, just a balance moved from one of their loans to the other.
+       SELECT bt.id, (fl.loan_reference || ' -> ' || tl.loan_reference) AS reference_no, bt.amount, 'POSTED' AS status,
+              bt.created_at AS transaction_date, bt.processed_branch_code, NULL AS description,
+              'Loan Balance Transfer' AS transaction_name, 0 AS balance_direction,
+              ('From ' || fl.loan_reference || ' to ' || tl.loan_reference) AS product_name, NULL AS account_number,
+              'loan_transfer' AS kind
+         FROM public.loan_balance_transfers bt
+         JOIN public.loans fl ON fl.id = bt.from_loan_id
+         JOIN public.loans tl ON tl.id = bt.to_loan_id
+        WHERE bt.financial_info_id = $1
      ) t
      WHERE ($4::text IS NULL OR t.kind = $4)
      ORDER BY t.transaction_date DESC, t.reference_no DESC LIMIT $2 OFFSET $3`,

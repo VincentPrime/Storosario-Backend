@@ -52,6 +52,25 @@ export const disburse = asyncHandler(async (req, res) => {
   res.locals.recordId = req.params.id;
   send(res, await svc.disburseLoan(req.db, req.params.id, await actor(req), req.activeBranch.code));
 });
+export const releaseReview = asyncHandler(async (req, res) => send(res, await svc.releaseReview(req.db, req.params.id)));
+export const updateDeductions = asyncHandler(async (req, res) => {
+  res.locals.recordId = req.params.id;
+  send(res, await svc.updateLoanDeductions(req.db, req.params.id, req.body));
+});
+export const transferBalance = asyncHandler(async (req, res) => {
+  res.locals.recordId = req.params.id;
+  send(res, await svc.transferLoanBalance(req.db, req.params.id, req.body.to_loan_id, await actor(req), req.activeBranch.code));
+});
+
+export const addCoMaker = asyncHandler(async (req, res) => {
+  const r = await svc.addCoMaker(req.db, req.params.id, req.body, await actor(req));
+  res.locals.recordId = r.id;
+  send(res, r, 201);
+});
+export const removeCoMaker = asyncHandler(async (req, res) => {
+  res.locals.recordId = req.params.coMakerId;
+  send(res, await svc.removeCoMaker(req.db, req.params.id, req.params.coMakerId));
+});
 
 export const recordPayment = asyncHandler(async (req, res) => {
   const r = await svc.recordPayment(req.db, req.body, await actor(req), req.activeBranch.code);

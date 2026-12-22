@@ -5,7 +5,18 @@ import { authenticate, authorize } from '../middleware/auth';
 import { branchContext, locate } from '../middleware/branch';
 import { applicationAbility, gmOnly, loanAbility } from '../middleware/loanAccess';
 import { validate } from '../middleware/validate';
-import { applicationAction, applicationCreate, interestMethodCreate, loanPaymentCreate, loanPreview, loanProductCreate, loanProductUpdate } from '../types/schemas';
+import {
+  applicationAction,
+  applicationCreate,
+  coMakerCreate,
+  interestMethodCreate,
+  loanBalanceTransfer,
+  loanDeductionsUpdate,
+  loanPaymentCreate,
+  loanPreview,
+  loanProductCreate,
+  loanProductUpdate,
+} from '../types/schemas';
 
 const r = Router();
 r.use(authenticate, branchContext, authorize('loans', 'accounting', 'teller', 'gm', 'admin'), auditTrail('loans'));
@@ -27,6 +38,11 @@ r.post('/applications', loanAbility('process'), validate(applicationCreate), loc
 r.get('/applications/:id', locate('params', 'id', 'loan_applications'), c.getApplication);
 r.post('/applications/:id/action', validate(applicationAction), applicationAbility, locate('params', 'id', 'loan_applications'), c.actOnApplication);
 
+// Co-Makers: purely informational (see migration 019) - anyone who can file/review an application can
+// add or remove one, same as the rest of the application itself.
+r.post('/applications/:id/co-makers', loanAbility('process'), validate(coMakerCreate), locate('params', 'id', 'loan_applications'), c.addCoMaker);
+r.delete('/applications/:id/co-makers/:coMakerId', loanAbility('process'), locate('params', 'id', 'loan_applications'), c.removeCoMaker);
+
 // Once a loan is released, only Cash/Teller can record a payment on it - the Loans module itself
 // (processing, releasing, even the Supervisor) only handles applications, approval and disbursement.
 r.post('/payments', authorize('teller', 'admin'), validate(loanPaymentCreate), locate('body', 'loan_id', 'loans'), c.recordPayment);
@@ -42,7 +58,15 @@ r.get('/', locate('query', 'financial_info_id', 'users_financial_info'), c.listL
 r.get('/:id', locate('params', 'id', 'loans'), c.getLoan);
 // CDA Truth-in-Lending disclosure (total loan amount, finance charge, net proceeds, finance-charge %)
 r.get('/:id/disclosure', locate('params', 'id', 'loans'), c.loanDisclosure);
+// Loan Releaser review/correction, right up until release: the full deduction breakdown, and the
+// ability to correct any of the computed peso amounts if there's an error - gated the same way
+// disbursing itself already is (loanAbility('release'), admin/superadmin always pass).
+r.get('/:id/release-review', loanAbility('release'), locate('params', 'id', 'loans'), c.releaseReview);
+r.patch('/:id/deductions', loanAbility('release'), validate(loanDeductionsUpdate), locate('params', 'id', 'loans'), c.updateDeductions);
 r.post('/:id/disburse', loanAbility('release'), locate('params', 'id', 'loans'), c.disburse);
 r.get('/:id/payments', locate('params', 'id', 'loans'), c.listPayments);
 r.get('/:id/passbook', locate('params', 'id', 'loans'), c.passbook);
+
+// Loan Payoff Using Another Loan - same Cash/Teller gate as recording a payment.
+r.post('/:id/transfer-balance', authorize('teller', 'admin'), validate(loanBalanceTransfer), locate('params', 'id', 'loans'), c.transferBalance);
 export default r;

@@ -188,15 +188,44 @@ export const applicationCreate = z.object({
   // Fixed Retention is always 2% - the RATE can no longer be chosen. Only the resulting peso amount can be
   // overridden (defaults to 2% of requested_amount, computed server-side, when this is left out).
   retention_amount: z.number().min(0, 'Cannot be negative').optional(),
+  // Savings3/Life Insurance defaults to ₱1,000 server-side when left out; may be set to any amount from
+  // 0 up (0 included - "the Loan Releaser should be able to... set it to ₱0 when necessary").
+  life_insurance_amount: z.number().min(0, 'Cannot be negative').optional(),
   // Only honored when the filer is a loans supervisor choosing someone else as "Approved By" #1;
   // everyone else always gets their own name there, regardless of what is sent.
   approved_by_1_id: uuid.optional(),
   remarks: z.string().optional(),
 });
+/** Co-Maker: record-keeping only - a snapshot of the member and their balances at the moment they were
+ *  picked, since they may live in a different branch's database than this application. */
+export const coMakerCreate = z.object({
+  co_maker_financial_info_id: uuid,
+  co_maker_branch_code: z.string().min(1).max(20),
+  co_maker_name: z.string().min(1).max(200),
+  co_maker_acct_no: z.string().max(50).optional(),
+  co_maker_special_deposit: z.number().optional(),
+  co_maker_share_capital: z.number().optional(),
+  co_maker_savings: z.number().optional(),
+});
+
 export const applicationAction = z.object({
   action: z.enum(['APPROVED', 'REJECTED', 'CANCELLED', 'GM_APPROVE', 'GM_REJECT']),
   remarks: z.string().optional(),
 });
+/** Loan Releaser review/correction, right before release - only the computed peso AMOUNTS can be
+ *  corrected (never the rates/provider, which stay rule-driven), and only while still Approved for Releasing. */
+export const loanDeductionsUpdate = z.object({
+  retention_amount: money.optional(),
+  insurance_amount: money.optional(),
+  service_fee_amount: money.optional(),
+  savings_deposit_amount: money.optional(),
+  life_insurance_amount: money.optional(),
+});
+
+/** Loan Payoff Using Another Loan: zero out THIS loan's remaining principal and fold it into to_loan_id
+ *  (the member's other loan) - only the remaining principal moves, any remaining interest is waived. */
+export const loanBalanceTransfer = z.object({ to_loan_id: uuid });
+
 export const loanPaymentCreate = z.object({
   loan_id: uuid,
   amount_paid: z.number().positive(),
